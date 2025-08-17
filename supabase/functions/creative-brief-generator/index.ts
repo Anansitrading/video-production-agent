@@ -72,15 +72,14 @@ Format your response as a structured creative brief that's both professional and
 
         // Save to database if projectId provided
         if (projectId && supabaseUrl && serviceRoleKey) {
-            await fetch(`${supabaseUrl}/rest/v1/video_projects`, {
-                method: 'POST',
+            await fetch(`${supabaseUrl}/rest/v1/video_projects?id=eq.${projectId}`, {
+                method: 'PATCH',
                 headers: {
                     'Authorization': `Bearer ${serviceRoleKey}`,
                     'apikey': serviceRoleKey,
                     'Content-Type': 'application/json'
                 },
                 body: JSON.stringify({
-                    id: projectId,
                     creative_brief: creativeBrief,
                     status: 'brief_generated',
                     updated_at: new Date().toISOString()
