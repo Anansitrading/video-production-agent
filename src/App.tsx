@@ -4,6 +4,8 @@ import { VideoAgentProvider } from './contexts/VideoAgentContext'
 import { ChatPane } from './components/ChatPane'
 import { ChatInputBox } from './components/ChatInputBox'
 import { ExploreWall } from './components/ExploreWall'
+import GeminiControls from './components/GeminiControls'
+import TemplateBrowser from './components/TemplateBrowser'
 import { useVideoAgent } from './contexts/VideoAgentContext'
 import { useAuth } from './contexts/AuthContext'
 import { RotateCcw, Sparkles, Menu, X } from 'lucide-react'
@@ -16,29 +18,35 @@ function AppContent() {
     isProcessing, 
     approveStoryboard,
     currentStep,
-    videoClips 
+    videoClips,
+    saveProjectAsTemplate
   } = useVideoAgent()
   const { signInAnonymously, user } = useAuth()
-  const [showExploreWall, setShowExploreWall] = useState(false)
+  const [showRightPanel, setShowRightPanel] = useState(false)
+  const [rightPanelTab, setRightPanelTab] = useState<'explore' | 'templates'>('explore')
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
 
-  const handleSendMessage = async (message: string) => {
-    // Detect if this is a new project request
-    const projectKeywords = [
-      'create', 'make', 'generate', 'video about', 'video on', 'produce',
-      'build', 'develop', 'design', 'I want', 'I need', 'help me'
-    ]
+  const handleSendMessage = async (message: string, media?: { name: string; type: string; data: string | Blob }) => {
+    // For this demo, starting a new project does not support media uploads yet.
+    // We will use the standard sendMessage for conversations.
+    // A more robust implementation could handle project creation from media.
     
-    const isNewProject = projectKeywords.some(keyword => 
+    const isNewProject = !currentProject && !media && projectKeywords.some(keyword =>
       message.toLowerCase().includes(keyword.toLowerCase())
-    )
-    
+    );
+
     if (isNewProject) {
-      await startNewProject(message)
+      await startNewProject(message);
     } else {
-      await sendMessage(message)
+      await sendMessage(message, media);
     }
-  }
+  };
+
+  // Keywords to detect a new project request
+  const projectKeywords = [
+    'create', 'make', 'generate', 'video about', 'video on', 'produce',
+    'build', 'develop', 'design', 'I want', 'I need', 'help me'
+  ];
 
   const handleApprove = () => {
     approveStoryboard()
@@ -71,7 +79,7 @@ function AppContent() {
       <div className="flex h-screen">
         {/* Chat Panel */}
         <div className={`flex-1 flex flex-col ${
-          showExploreWall ? 'lg:w-2/3' : 'w-full'
+          showRightPanel ? 'lg:w-2/3' : 'w-full'
         } transition-all duration-300`}>
           <div className="flex-1 p-4">
             <ChatPane className="h-full" />
@@ -96,6 +104,18 @@ function AppContent() {
                   <Sparkles className="inline w-5 h-5 mr-2" />
                   Approve & Generate Final Videos
                 </button>
+                <button
+                  onClick={() => {
+                    const name = prompt('Enter a name for this template:');
+                    if (name) {
+                      saveProjectAsTemplate(name);
+                    }
+                  }}
+                  className="glass-button"
+                  disabled={isProcessing}
+                >
+                  Save as Template
+                </button>
               </div>
             )}
             
@@ -112,10 +132,22 @@ function AppContent() {
                 </button>
                 
                 <button
-                  onClick={() => setShowExploreWall(!showExploreWall)}
+                  onClick={() => {
+                    setRightPanelTab('explore');
+                    setShowRightPanel(!showRightPanel);
+                  }}
                   className="glass-button"
                 >
-                  {showExploreWall ? 'Hide' : 'Show'} Explore Wall
+                  {showRightPanel && rightPanelTab === 'explore' ? 'Hide' : 'Show'} Explore Wall
+                </button>
+                <button
+                  onClick={() => {
+                    setRightPanelTab('templates');
+                    setShowRightPanel(!showRightPanel);
+                  }}
+                  className="glass-button"
+                >
+                  {showRightPanel && rightPanelTab === 'templates' ? 'Hide' : 'Show'} Templates
                 </button>
               </div>
               
@@ -126,6 +158,8 @@ function AppContent() {
                 </div>
               )}
             </div>
+
+            <GeminiControls />
             
             <ChatInputBox 
               onSendMessage={handleSendMessage}
@@ -134,22 +168,23 @@ function AppContent() {
           </div>
         </div>
         
-        {/* Explore Wall Panel */}
+        {/* Right Side Panel */}
         <div className={`transition-all duration-300 ${
-          showExploreWall 
+          showRightPanel
             ? 'lg:w-1/3 w-full lg:relative absolute inset-0 z-40' 
             : 'w-0 overflow-hidden'
-        } ${isMobileMenuOpen && showExploreWall ? 'block' : 'lg:block hidden'}`}>
-          {showExploreWall && (
+        } ${isMobileMenuOpen && showRightPanel ? 'block' : 'lg:block hidden'}`}>
+          {showRightPanel && (
             <div className="h-full p-4">
-              <ExploreWall />
+              {rightPanelTab === 'explore' && <ExploreWall />}
+              {rightPanelTab === 'templates' && <TemplateBrowser />}
             </div>
           )}
         </div>
       </div>
       
       {/* Mobile overlay */}
-      {isMobileMenuOpen && showExploreWall && (
+      {isMobileMenuOpen && showRightPanel && (
         <div 
           className="lg:hidden fixed inset-0 bg-black/50 z-30"
           onClick={() => setIsMobileMenuOpen(false)}

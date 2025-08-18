@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import { Play, Shuffle, Calendar, Users, Eye } from 'lucide-react'
-import { supabaseApi, VideoProject } from '../lib/supabase'
+import { VideoProject } from '../lib/supabase'
 import { useVideoAgent } from '../contexts/VideoAgentContext'
 
 export function ExploreWall() {

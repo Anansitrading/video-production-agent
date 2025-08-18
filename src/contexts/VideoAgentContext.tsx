@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useEffect, useState } from 'react'
-import { supabaseApi, VideoProject, StoryboardFrame, VideoClip } from '../lib/supabase'
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
+import { supabaseApi, VideoProject, StoryboardFrame, VideoClip } from '../lib/supabase';
+import { useVoiceSynthesis } from '../hooks/useVoiceSynthesis';
 
 export interface Message {
   id: string
@@ -9,6 +10,16 @@ export interface Message {
   data?: any
   step?: number
   status?: 'processing' | 'completed' | 'error'
+  isStreaming?: boolean
+}
+
+interface PipelineUpdate {
+  stage: string;
+  status?: string;
+  message?: string;
+  progress?: number;
+  data?: any;
+  projectId?: string;
 }
 
 interface VideoAgentContextType {
@@ -19,27 +30,70 @@ interface VideoAgentContextType {
   videoClips: VideoClip[]
   isProcessing: boolean
   currentStep: number
+  isConnected: boolean
+  pipelineStatus: PipelineUpdate | null;
+
+  // Gemini Controls State
+  turnCoverage: boolean
+  affectiveDialog: boolean
+  proactiveAudio: boolean
+  groundingWithGoogleSearch: boolean
+  selectedVoice: string
+  planningModel: string
 
   // Actions
   startNewProject: (userMessage: string) => Promise<void>
-  sendMessage: (message: string) => Promise<void>
+  sendMessage: (message: string, media?: any) => Promise<void>
   regenerateFrame: (frameId: string, newPrompt: string) => Promise<void>
   approveStoryboard: () => Promise<void>
   loadProject: (projectId: string) => Promise<void>
   resetSession: () => void
+  loadProjectFromTemplate: (templateId: string) => Promise<void>;
+  saveProjectAsTemplate: (templateName: string) => Promise<void>;
+
+  // Gemini Controls Setters
+  setTurnCoverage: (value: boolean) => void
+  setAffectiveDialog: (value: boolean) => void
+  setProactiveAudio: (value: boolean) => void
+  setGroundingWithGoogleSearch: (value: boolean) => void
+  setSelectedVoice: (value: string) => void
+  setPlanningModel: (value: string) => void
 }
 
-const VideoAgentContext = createContext<VideoAgentContextType>({} as VideoAgentContextType)
+const VideoAgentContext = createContext<VideoAgentContextType>({} as VideoAgentContextType);
+
+// Helper to convert Blob to base64
+const blobToBase64 = (blob: Blob): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result as string);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+};
 
 export function VideoAgentProvider({ children }: { children: React.ReactNode }) {
-  const [currentProject, setCurrentProject] = useState<VideoProject | null>(null)
-  const [messages, setMessages] = useState<Message[]>([])
-  const [storyboardFrames, setStoryboardFrames] = useState<StoryboardFrame[]>([])
-  const [videoClips, setVideoClips] = useState<VideoClip[]>([])
-  const [isProcessing, setIsProcessing] = useState(false)
-  const [currentStep, setCurrentStep] = useState(1)
+  const [currentProject, setCurrentProject] = useState<VideoProject | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [storyboardFrames, setStoryboardFrames] = useState<StoryboardFrame[]>([]);
+  const [videoClips, setVideoClips] = useState<VideoClip[]>([]);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [currentStep, setCurrentStep] = useState(0);
+  const [isConnected, setIsConnected] = useState(false);
+  const [pipelineStatus, setPipelineStatus] = useState<PipelineUpdate | null>(null);
+  const [socket, setSocket] = useState<WebSocket | null>(null);
+  const reconnectAttempts = useRef(0);
 
-  // Add message to chat
+  const { queueSpeech } = useVoiceSynthesis();
+
+  // State for Gemini Controls
+  const [turnCoverage, setTurnCoverage] = useState(true)
+  const [affectiveDialog, setAffectiveDialog] = useState(false)
+  const [proactiveAudio, setProactiveAudio] = useState(true)
+  const [groundingWithGoogleSearch, setGroundingWithGoogleSearch] = useState(false)
+  const [selectedVoice, setSelectedVoice] = useState('aoede')
+  const [planningModel, setPlanningModel] = useState('gemini-2.0-flash')
+
   const addMessage = (message: Omit<Message, 'id' | 'timestamp'>) => {
     const newMessage: Message = {
       ...message,
@@ -50,397 +104,163 @@ export function VideoAgentProvider({ children }: { children: React.ReactNode }) 
     return newMessage
   }
 
-  // Start new video project
-  const startNewProject = async (userMessage: string) => {
-    try {
-      setIsProcessing(true)
-      setCurrentStep(1)
-      
-      // Add user message
-      addMessage({
-        type: 'user',
-        content: userMessage
-      })
+  const handlePipelineUpdate = useCallback((update: PipelineUpdate) => {
+    setPipelineStatus(update);
+    const step = getStepFromStage(update.stage);
+    setCurrentStep(step);
 
-      // Add processing message
-      const processingMsg = addMessage({
-        type: 'agent',
-        content: '🎬 **Starting your video project!**\n\nStep 1: Analyzing your request and creating a professional creative brief with Gemini AI...\n\nThis will establish the foundation for your entire video project, including target audience, tone, style, and key scenes.',
-        status: 'processing',
-        step: 1
-      })
-
-      // Call pipeline orchestrator
-      const response = await supabaseApi.callEdgeFunction('pipeline-orchestrator', {
-        userMessage,
-        step: 1,
-        action: 'start'
-      })
-
-      if (response.data) {
-        const { creativeBrief, projectId } = response.data
-        
-        // Update processing message with results
-        setMessages(prev => prev.map(msg => 
-          msg.id === processingMsg.id 
-            ? { 
-                ...msg, 
-                content: `✨ **Creative Brief Generated Successfully!**\n\n${creativeBrief}\n\n---\n\n**Next Step:** I'll now generate storyboard frames based on this creative brief using DALL-E for high-quality cinematic visuals.`,
-                status: 'completed'
-              }
-            : msg
-        ))
-
-        // Load project data
-        if (projectId) {
-          await loadProject(projectId)
-          setCurrentStep(2)
-          
-          // Proceed to storyboard generation
-          setTimeout(() => generateStoryboard(projectId, creativeBrief), 2000)
-        }
+    if (update.data) {
+      if (update.data.creativeBrief) {
+        addMessage({ type: 'agent', content: `✨ **Creative Brief Generated**\n\n${update.data.creativeBrief}`, status: 'completed', step });
       }
-    } catch (error) {
-      console.error('Error starting project:', error)
-      const errorMessage = error.message?.includes('quota') || error.message?.includes('rate limit')
-        ? '⚠️ **API quota limit reached.** The Gemini AI service is temporarily unavailable due to high usage. This is expected during peak hours. Please try again in a few minutes.'
-        : 'Sorry, there was an error starting your project. Please try again.'
-      
-      addMessage({
-        type: 'agent',
-        content: errorMessage,
-        status: 'error'
-      })
-    } finally {
-      setIsProcessing(false)
-    }
-  }
-
-  // Generate storyboard frames
-  const generateStoryboard = async (projectId: string, creativeBrief: string) => {
-    try {
-      setIsProcessing(true)
-      setCurrentStep(2)
-
-      const processingMsg = addMessage({
-        type: 'agent',
-        content: 'Generating storyboard frames with DALL-E...',
-        status: 'processing',
-        step: 2
-      })
-
-      const response = await supabaseApi.callEdgeFunction('pipeline-orchestrator', {
-        projectId,
-        step: 2,
-        sessionData: { creativeBrief }
-      })
-
-      if (response.data) {
-        const { storyboardFrames: frames } = response.data
-        
-        setMessages(prev => prev.map(msg => 
-          msg.id === processingMsg.id 
-            ? { 
-                ...msg, 
-                content: `✨ Storyboard generated successfully with ${frames?.length || 0} cinematic frames!\n\nEach frame has been carefully crafted to tell your story visually. You can click on any frame to edit its prompt and regenerate it.`, 
-                status: 'completed',
-                data: { storyboardFrames: frames }
-              }
-            : msg
-        ))
-
-        if (frames) {
-          setStoryboardFrames(frames)
-          setCurrentStep(3)
-          
-          // Proceed to video previews
-          setTimeout(() => generateVideoPreviews(projectId, frames), 2000)
-        }
+      if (update.data.storyboardFrames) {
+        setStoryboardFrames(update.data.storyboardFrames);
+        addMessage({ type: 'agent', content: `🎨 **Storyboard Created**\n\n${update.data.storyboardFrames.length} frames generated.`, status: 'completed', step, data: { storyboardFrames: update.data.storyboardFrames } });
       }
-    } catch (error) {
-      console.error('Error generating storyboard:', error)
-      const errorMessage = error.message?.includes('quota') || error.message?.includes('rate limit') 
-        ? '⚠️ API quota limit reached. The storyboard generation is temporarily unavailable. This is expected during high usage periods.'
-        : 'Error generating storyboard frames. Please try again.'
-      
-      addMessage({
-        type: 'agent',
-        content: errorMessage,
-        status: 'error'
-      })
-    } finally {
-      setIsProcessing(false)
-    }
-  }
-
-  // Generate video previews
-  const generateVideoPreviews = async (projectId: string, frames: StoryboardFrame[]) => {
-    try {
-      setIsProcessing(true)
-      setCurrentStep(3)
-
-      const processingMsg = addMessage({
-        type: 'agent',
-        content: 'Creating draft video previews with Veo 3 AI...\n\nThis step uses Fal.ai to convert your storyboard frames into short video clips. Each frame will become a 2-4 second video preview.',
-        status: 'processing',
-        step: 3
-      })
-
-      const response = await supabaseApi.callEdgeFunction('pipeline-orchestrator', {
-        projectId,
-        step: 3,
-        sessionData: { storyboardFrames: frames }
-      })
-
-      if (response.data) {
-        const { videoClips: clips } = response.data
-        
-        setMessages(prev => prev.map(msg => 
-          msg.id === processingMsg.id 
-            ? { 
-                ...msg, 
-                content: `🎆 Draft video previews are ready!\n\n${clips?.length || 0} video clips have been generated from your storyboard frames. Please review them below and click “Approve” when you’re satisfied to proceed with final high-quality rendering.\n\n**Next:** Review videos → Approve for final rendering → Video concatenation`, 
-                status: 'completed',
-                data: { videoClips: clips }
-              }
-            : msg
-        ))
-
-        if (clips) {
-          setVideoClips(clips)
-          setCurrentStep(4)
-        }
+      if (update.data.videoClips) {
+        setVideoClips(update.data.videoClips);
+        addMessage({ type: 'agent', content: `🎬 **Video Previews Ready**\n\nReview the generated clips.`, status: 'completed', step, data: { videoClips: update.data.videoClips } });
       }
-    } catch (error) {
-      console.error('Error generating video previews:', error)
-      const errorMessage = error.message?.includes('quota') || error.message?.includes('rate limit')
-        ? '⚠️ Fal.ai API quota limit reached. Video generation is temporarily unavailable. This is expected during high usage periods.'
-        : 'Error generating video previews. The video generation service may be temporarily unavailable.'
-      
-      addMessage({
-        type: 'agent',
-        content: errorMessage,
-        status: 'error'
-      })
-    } finally {
-      setIsProcessing(false)
-    }
-  }
-
-  // Send regular message
-  const sendMessage = async (message: string) => {
-    addMessage({
-      type: 'user',
-      content: message
-    })
-
-    // Add bot response (simplified for demo)
-    addMessage({
-      type: 'agent',
-      content: 'I understand your request. For this demo, please start a new project to see the full AI pipeline in action.',
-      status: 'completed'
-    })
-  }
-
-  // Regenerate single frame
-  const regenerateFrame = async (frameId: string, newPrompt: string) => {
-    try {
-      setIsProcessing(true)
-      
-      const processingMsg = addMessage({
-        type: 'agent',
-        content: `🎨 **Regenerating storyboard frame...**\n\nUsing your updated prompt: "${newPrompt}"\n\nThis will create a new image with DALL-E while keeping the same frame position in your storyboard.`,
-        status: 'processing'
-      })
-
-      // Call the regeneration endpoint
-      const response = await supabaseApi.callEdgeFunction('pipeline-orchestrator', {
-        action: 'regenerate_frame',
-        frameId,
-        newPrompt,
-        projectId: currentProject?.id
-      })
-
-      if (response.data) {
-        setMessages(prev => prev.map(msg => 
-          msg.id === processingMsg.id 
-            ? { 
-                ...msg, 
-                content: '✨ **Frame regenerated successfully!**\n\nThe storyboard frame has been updated with your new prompt. The changes are reflected in the storyboard gallery above.',
-                status: 'completed'
-              }
-            : msg
-        ))
-        
-        // Refresh storyboard frames
-        if (currentProject?.id) {
-          const updatedFrames = await supabaseApi.getProjectFrames(currentProject.id)
-          setStoryboardFrames(updatedFrames)
-        }
+      if (update.data.finalVideoUrl) {
+        addMessage({ type: 'agent', content: `🎉 **Video Complete!**`, status: 'completed', step, data: { finalVideoUrl: update.data.finalVideoUrl, playbook: update.data.playbook } });
       }
-    } catch (error) {
-      console.error('Error regenerating frame:', error)
-      const errorMessage = error.message?.includes('quota') || error.message?.includes('rate limit')
-        ? '⚠️ DALL-E API quota limit reached. Frame regeneration is temporarily unavailable.'
-        : 'Error regenerating frame. Please try again.'
-      
-      addMessage({
-        type: 'agent',
-        content: errorMessage,
-        status: 'error'
-      })
-    } finally {
-      setIsProcessing(false)
     }
-  }
+    if (update.projectId) {
+      setCurrentProject(prev => ({ ...prev, id: update.projectId, status: update.stage } as VideoProject));
+    }
+  }, []);
 
-  // Approve storyboard and proceed to final rendering
-  const approveStoryboard = async () => {
-    if (!currentProject) return
+  const handleFrameUpdate = useCallback((data: any) => {
+    const { frameId, data: updateData } = data;
+    setStoryboardFrames(prev => prev.map(frame => frame.id === frameId ? updateData.frame : frame));
+    if (updateData.clip) {
+      setVideoClips(prev => {
+        const index = prev.findIndex(clip => clip.frame_id === frameId);
+        if (index >= 0) {
+          const updated = [...prev];
+          updated[index] = updateData.clip;
+          return updated;
+        }
+        return prev;
+      });
+    }
+    addMessage({ type: 'agent', content: `✅ Frame updated successfully!`, status: 'completed' });
+  }, []);
 
-    try {
-      setIsProcessing(true)
-      setCurrentStep(5)
+  const handleWebSocketMessage = useCallback((data: any) => {
+    switch (data.type) {
+      case 'message':
+        addMessage({ type: 'agent', content: data.content, status: 'completed' });
+        if (proactiveAudio && data.content) queueSpeech(data.content);
+        break;
+      case 'pipeline_update':
+        handlePipelineUpdate(data);
+        break;
+      case 'pipeline_progress':
+        setPipelineStatus(prev => ({ ...prev, progress: data.progress, message: data.message } as PipelineUpdate));
+        break;
+      case 'frame_updated':
+        handleFrameUpdate(data);
+        break;
+      case 'template_saved':
+        addMessage({ type: 'agent', content: data.message, status: 'completed' });
+        break;
+      case 'error':
+        addMessage({ type: 'agent', content: data.message, status: 'error' });
+        break;
+      default:
+        console.log('Unknown message type:', data.type);
+    }
+  }, [proactiveAudio, queueSpeech, handlePipelineUpdate, handleFrameUpdate]);
 
-      const processingMsg = addMessage({
-        type: 'agent',
-        content: '🎆 **Generating final high-quality videos!**\n\nStep 5: Creating final videos with enhanced quality using Veo 3...\n\nThis process will take several minutes as each frame is rendered at maximum quality.',
-        status: 'processing',
-        step: 5
-      })
+  const initializeWebSocket = useCallback(() => {
+    const projectRef = import.meta.env.VITE_SUPABASE_URL.split('.')[0].split('//')[1];
+    const wsUrl = `wss://${projectRef}.supabase.co/functions/v1/pipeline-orchestrator`;
 
-      // Simulate final video generation
-      setTimeout(async () => {
-        setMessages(prev => prev.map(msg => 
-          msg.id === processingMsg.id 
-            ? { 
-                ...msg, 
-                content: '✨ **Final videos generated successfully!**\n\nStep 6: Now concatenating all video clips using FFmpeg...\n\nThis will combine all your video clips into a single seamless video with professional transitions.',
-                status: 'completed'
-              }
-            : msg
-        ))
-        
-        setCurrentStep(6)
-        
-        // Add concatenation message
-        const concatMsg = addMessage({
-          type: 'agent',
-          content: '🎥 **Video concatenation in progress...**\n\nUsing FFmpeg to:\n- Download all video clips\n- Merge them seamlessly\n- Add background audio (if provided)\n- Generate video thumbnail\n- Upload final video to storage',
-          status: 'processing',
-          step: 6
-        })
-        
-        // Simulate concatenation
+    const ws = new WebSocket(wsUrl);
+    setSocket(ws);
+
+    ws.onopen = () => {
+      console.log('WebSocket connected');
+      setIsConnected(true);
+      reconnectAttempts.current = 0;
+    };
+
+    ws.onmessage = (event) => handleWebSocketMessage(JSON.parse(event.data));
+    ws.onerror = (error) => console.error('WebSocket error:', error);
+    ws.onclose = () => {
+      setIsConnected(false);
+      if (reconnectAttempts.current < 5) {
         setTimeout(() => {
-          setMessages(prev => prev.map(msg => 
-            msg.id === concatMsg.id 
-              ? { 
-                  ...msg, 
-                  content: '✅ **Video concatenation completed!**\n\nStep 7: Generating project playbook with Gemini AI...\n\nCreating a comprehensive YAML playbook for project reproduction and remixing.',
-                  status: 'completed'
-                }
-              : msg
-          ))
-          
-          setCurrentStep(7)
-          
-          // Add playbook generation
-          const playbookMsg = addMessage({
-            type: 'agent',
-            content: '📜 **Generating project playbook...**\n\nCreating detailed documentation with:\n- Project parameters\n- Generation seeds\n- Reproduction guide\n- Remix suggestions',
-            status: 'processing',
-            step: 7
-          })
-          
-          // Final completion
-          setTimeout(() => {
-            setMessages(prev => prev.map(msg => 
-              msg.id === playbookMsg.id 
-                ? { 
-                    ...msg, 
-                    content: '✨ **Playbook generated successfully!**\n\nStep 8: Publishing to Explore Wall...',
-                    status: 'completed'
-                  }
-                : msg
-            ))
-            
-            setCurrentStep(8)
-            
-            // Final success message
-            setTimeout(() => {
-              addMessage({
-                type: 'agent',
-                content: '🎉 **Your video project is complete!**\n\n✅ Creative brief generated\n✅ Storyboard frames created\n✅ Video clips generated\n✅ Final videos rendered\n✅ Videos concatenated with FFmpeg\n✅ Project playbook created\n✅ Published to Explore Wall\n\n**Your video is now live!** You can view it in the Explore Wall, download it, or use it as a base for creating remixes. Start a new project to create another amazing video!',
-                status: 'completed',
-                step: 8
-              })
-              setIsProcessing(false)
-            }, 2000)
-          }, 3000)
-        }, 4000)
-      }, 3000)
-      
-    } catch (error) {
-      console.error('Error in final rendering:', error)
-      addMessage({
-        type: 'agent',
-        content: 'Error in final video generation. Please try again.',
-        status: 'error'
-      })
-      setIsProcessing(false)
-    }
-  }
+          reconnectAttempts.current++;
+          initializeWebSocket();
+        }, 1000 * Math.pow(2, reconnectAttempts.current));
+      }
+    };
+  }, [handleWebSocketMessage]);
 
-  // Load existing project
-  const loadProject = async (projectId: string) => {
-    try {
-      const project = await supabaseApi.getProject(projectId)
-      setCurrentProject(project)
-      
-      const frames = await supabaseApi.getProjectFrames(projectId)
-      setStoryboardFrames(frames)
-      
-    } catch (error) {
-      console.error('Error loading project:', error)
-    }
-  }
-
-  // Reset session
-  const resetSession = () => {
-    setCurrentProject(null)
-    setMessages([])
-    setStoryboardFrames([])
-    setVideoClips([])
-    setIsProcessing(false)
-    setCurrentStep(1)
-  }
-
-  // Initialize with welcome message
   useEffect(() => {
-    if (messages.length === 0) {
-      addMessage({
-        type: 'agent',
-        content: 'Welcome to the Video Production Agent! 🎬\n\nI\'ll help you create amazing videos through an AI-powered pipeline. Just describe your video idea and I\'ll:\n\n1. Generate a creative brief\n2. Create storyboard frames\n3. Generate video previews\n4. Allow you to review and edit\n5. Render final high-quality videos\n6. Create a playbook for remixing\n\nWhat kind of video would you like to create?',
-        status: 'completed'
-      })
+    initializeWebSocket();
+    return () => socket?.close();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const sendMessage = useCallback(async (message: string, media?: any) => {
+    if (socket?.readyState !== WebSocket.OPEN) {
+      addMessage({ type: 'agent', content: 'Connection not ready. Please wait...', status: 'error' });
+      return;
     }
-  }, [])
+    addMessage({ type: 'user', content: message, data: media ? { media } : undefined });
+
+    const payload = {
+      userMessage: message,
+      media: media ? {
+        name: media.name,
+        type: media.type,
+        data: media.data instanceof Blob ? await blobToBase64(media.data) : media.data,
+      } : undefined,
+      context: {
+        turnCoverage,
+        affectiveDialog,
+        proactiveAudio,
+        groundingWithGoogleSearch,
+        selectedVoice,
+        planningModel,
+        currentProjectId: currentProject?.id,
+        currentStage: pipelineStatus?.stage,
+      }
+    };
+    socket.send(JSON.stringify(payload));
+  }, [socket, currentProject, pipelineStatus, turnCoverage, affectiveDialog, proactiveAudio, groundingWithGoogleSearch, selectedVoice, planningModel]);
+
+  const getStepFromStage = (stage: string): number => {
+    const stageMap: Record<string, number> = { 'idle': 0, 'brief': 1, 'storyboard': 2, 'preview': 3, 'review': 4, 'final': 5, 'complete': 6 };
+    return stageMap[stage] || 0;
+  };
+
+  const resetSession = useCallback(() => {
+    setCurrentProject(null);
+    setMessages([]);
+    setStoryboardFrames([]);
+    setVideoClips([]);
+    setIsProcessing(false);
+    setCurrentStep(0);
+    setPipelineStatus(null);
+    if (socket) socket.close();
+    initializeWebSocket();
+  }, [socket, initializeWebSocket]);
 
   const value = {
-    currentProject,
-    messages,
-    storyboardFrames,
-    videoClips,
-    isProcessing,
-    currentStep,
-    startNewProject,
-    sendMessage,
-    regenerateFrame,
-    approveStoryboard,
-    loadProject,
-    resetSession
-  }
+    currentProject, messages, storyboardFrames, videoClips, isProcessing, currentStep, isConnected, pipelineStatus,
+    turnCoverage, affectiveDialog, proactiveAudio, groundingWithGoogleSearch, selectedVoice, planningModel,
+    startNewProject: (desc: string) => sendMessage(`Create a video about: ${desc}`),
+    approveStoryboard: () => sendMessage('[APPROVE_STORYBOARD]'),
+    regenerateFrame: (id: string, prompt: string) => sendMessage(`[EDIT_FRAME: ${id}, ${prompt}]`),
+    saveProjectAsTemplate: (name: string) => sendMessage(`[SAVE_TEMPLATE: ${name}]`),
+    loadProjectFromTemplate: (id: string) => sendMessage(`[LOAD_TEMPLATE: ${id}]`),
+    sendMessage, loadProject: async (id: string) => { /* manual load not part of conversational flow */ }, resetSession,
+    setTurnCoverage, setAffectiveDialog, setProactiveAudio, setGroundingWithGoogleSearch, setSelectedVoice, setPlanningModel,
+  };
 
   return (
     <VideoAgentContext.Provider value={value}>
