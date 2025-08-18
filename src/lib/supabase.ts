@@ -1,7 +1,7 @@
 import { createClient } from '@supabase/supabase-js'
 
-const supabaseUrl = 'https://deuqjwneopetvlucvwzo.supabase.co'
-const supabaseAnonKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRldXFqd25lb3BldHZsdWN2d3pvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3MzM5NzExODMsImV4cCI6MjA0OTU0NzE4M30.uN4Oq7hKRIFvVvk3lJsNZYDHF8YMZ4YiLHcT8xHxzek'
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || 'https://deuqjwneopetvlucvwzo.supabase.co'
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRldXFqd25lb3BldHZsdWN2d3pvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NTQ5MzQ4ODEsImV4cCI6MjA3MDUxMDg4MX0.XoY48WtuhK0mrqU-6sXKsz9szyYpVC8CWVLEkWQbNMk'
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey)
 
@@ -63,6 +63,38 @@ export interface ChatSession {
   session_data: Record<string, any>
   last_active: string
   created_at: string
+}
+
+// Helpers
+// Safely serialize arbitrary data to plain JSON-compatible objects.
+// - Converts Date to ISO string
+// - Drops functions/symbols/undefined
+// - Handles circular references by replacing with "[Circular]"
+function toSafeJson<T = any>(value: T): T {
+  const seen = new WeakSet()
+  const json = JSON.stringify(
+    value,
+    (_key, val) => {
+      if (val instanceof Date) return val.toISOString()
+      if (typeof val === 'function' || typeof val === 'symbol') return undefined
+      if (val === undefined) return undefined
+      if (val && typeof val === 'object') {
+        if (seen.has(val)) return '[Circular]'
+        seen.add(val)
+      }
+      return val
+    }
+  )
+  return json ? JSON.parse(json) : (json as unknown as T)
+}
+
+function preview(obj: any, max = 500): string {
+  try {
+    const str = JSON.stringify(obj)
+    return str.length > max ? str.slice(0, max) + `… (+${str.length - max} more chars)` : str
+  } catch {
+    return '[unserializable]'
+  }
 }
 
 // API call helpers
@@ -157,15 +189,68 @@ export const supabaseApi = {
   },
 
   // Edge function calls
-  async callEdgeFunction(functionName: string, body: any) {
-    const { data, error } = await supabase.functions.invoke(functionName, {
-      body,
-      headers: {
-        'Content-Type': 'application/json'
-      }
+  async callEdgeFunction(functionName: string, body: any, options?: { timeoutMs?: number }) {
+    const safeBody = toSafeJson(body)
+    // Try to use the user's JWT if available, otherwise fall back to anon key
+    let authToken: string | undefined
+    try {
+      const { data: sessionData } = await supabase.auth.getSession()
+      authToken = sessionData.session?.access_token
+    } catch {
+      // ignore
+    }
+
+    const authHeader = `Bearer ${authToken || (import.meta.env.VITE_SUPABASE_ANON_KEY || '')}`
+
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+
+    console.log('[supabaseApi.callEdgeFunction] invoke', functionName, {
+      hasUserToken: !!authToken,
+      payloadPreview: preview(safeBody),
+      timeoutMs: options?.timeoutMs ?? null
     })
 
-    if (error) throw error
-    return data
+    try {
+      const invokePromise = supabase.functions.invoke(functionName, {
+        body: safeBody,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: authHeader
+        }
+      })
+
+      let data: any, error: any
+      if (options?.timeoutMs) {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('Request timed out')), options.timeoutMs)
+        })
+        ;({ data, error } = await Promise.race([invokePromise, timeoutPromise]) as any)
+      } else {
+        ;({ data, error } = await invokePromise)
+      }
+
+      if (timeoutId) clearTimeout(timeoutId)
+
+      if (error) {
+        console.error('[supabaseApi.callEdgeFunction] error', {
+          functionName,
+          message: error.message,
+          name: (error as any).name,
+          context: (error as any).context || null
+        })
+        throw error
+      }
+
+      console.log('[supabaseApi.callEdgeFunction] success', functionName)
+      return data
+    } catch (err) {
+      if (timeoutId) clearTimeout(timeoutId)
+      if ((err as any)?.name === 'AbortError') {
+        console.error('[supabaseApi.callEdgeFunction] timeout', functionName)
+        throw new Error('Request timed out')
+      }
+      console.error('[supabaseApi.callEdgeFunction] exception', err)
+      throw err
+    }
   }
 }
