@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import { useState } from 'react'
 import { X, Sparkles, RotateCcw } from 'lucide-react'
 import { StoryboardFrame } from '../lib/supabase'
 
