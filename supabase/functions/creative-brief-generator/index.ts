@@ -43,8 +43,8 @@ Please generate a creative brief that includes:
 
 Format your response as a structured creative brief that's both professional and actionable.`;
 
-        // Call Gemini API
-        const geminiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent?key=${geminiApiKey}`, {
+        // Call Gemini API with flash model (lower quota usage)
+        const geminiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${geminiApiKey}`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'

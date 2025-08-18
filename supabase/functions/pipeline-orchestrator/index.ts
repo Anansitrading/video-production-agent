@@ -12,6 +12,22 @@ Deno.serve(async (req) => {
     }
 
     try {
+        console.log('Pipeline orchestrator called with method:', req.method);
+        console.log('Request headers:', Object.fromEntries(req.headers.entries()));
+        
+        let requestBody;
+        try {
+            requestBody = await req.json();
+            console.log('Request body:', requestBody);
+        } catch (parseError) {
+            console.error('Failed to parse request body:', parseError);
+            return new Response(JSON.stringify({
+                error: 'Invalid JSON in request body'
+            }), {
+                status: 400,
+                headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+            });
+        }
         const { 
             userMessage, 
             projectId, 
@@ -20,10 +36,11 @@ Deno.serve(async (req) => {
             action = 'start',
             frameId,
             newPrompt
-        } = await req.json();
+        } = requestBody;
 
         const supabaseUrl = Deno.env.get('SUPABASE_URL');
         const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+        const openAIApiKey = Deno.env.get('OPENAI_API_KEY');
 
         let currentProjectId = projectId;
         let response = { data: {} };
@@ -90,6 +107,76 @@ Deno.serve(async (req) => {
         }
 
         // Handle special actions
+        if (action === 'send_message') {
+            console.log('Processing send_message action with userMessage:', userMessage);
+            await updateProgress(currentProjectId || 'chat', 0, 'processing', 'Processing message...');
+
+            if (!openAIApiKey) {
+                console.error('OPENAI_API_KEY is missing from environment variables');
+                return new Response(JSON.stringify({
+                    error: 'OpenAI API key is not configured. Please contact the administrator.'
+                }), {
+                    status: 500,
+                    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+                });
+            }
+
+            try {
+                console.log('Calling OpenAI API...');
+                const chatResponse = await fetch('https://api.openai.com/v1/chat/completions', {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Bearer ${openAIApiKey}`,
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        model: 'gpt-4-turbo',
+                        messages: [
+                            { role: 'system', content: 'You are a helpful video production assistant. Your goal is to guide users through creating a video project, from creative brief to final render. Keep your responses concise, friendly, and focused on the video creation process.' },
+                            { role: 'user', content: userMessage }
+                        ]
+                    })
+                });
+
+                console.log('OpenAI API response status:', chatResponse.status);
+
+                if (!chatResponse.ok) {
+                    const errorBody = await chatResponse.text();
+                    console.error('OpenAI API error:', errorBody);
+                    return new Response(JSON.stringify({
+                        error: 'AI service temporarily unavailable. Please try again later.'
+                    }), {
+                        status: 500,
+                        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+                    });
+                }
+
+                const chatData = await chatResponse.json();
+                const botMessage = chatData.choices[0].message.content;
+                console.log('Successfully got response from OpenAI');
+
+                await updateProgress(currentProjectId || 'chat', 0, 'completed', 'Message processed successfully');
+
+                return new Response(JSON.stringify({
+                    data: {
+                        content: botMessage,
+                        message: 'Message processed successfully',
+                        timestamp: new Date().toISOString()
+                    }
+                }), {
+                    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+                });
+            } catch (openaiError) {
+                console.error('Error calling OpenAI:', openaiError);
+                return new Response(JSON.stringify({
+                    error: 'Failed to process your message. Please try again.'
+                }), {
+                    status: 500,
+                    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+                });
+            }
+        }
+
         if (action === 'regenerate_frame' && frameId && newPrompt) {
             await updateProgress(currentProjectId, step, 'processing', 'Regenerating storyboard frame...');
             
@@ -143,8 +230,12 @@ Deno.serve(async (req) => {
                         })
                     });
 
+                    console.log('Creative brief response status:', briefResponse.status);
+
                     if (!briefResponse.ok) {
-                        throw new Error('Creative brief generation failed');
+                        const errorBody = await briefResponse.text();
+                        console.error('Creative brief generation error:', errorBody);
+                        throw new Error(`Creative brief generation failed: ${errorBody}`);
                     }
 
                     const briefData = await briefResponse.json();
@@ -368,8 +459,19 @@ Deno.serve(async (req) => {
 
         } catch (stepError) {
             console.error(`Error in step ${step}:`, stepError);
-            await updateProgress(currentProjectId, step, 'error', stepError.message);
-            throw stepError;
+            const errorMessage = stepError instanceof Error ? stepError.message : 'Unknown error occurred';
+            await updateProgress(currentProjectId, step, 'error', errorMessage);
+            
+            return new Response(JSON.stringify({
+                error: {
+                    code: 'STEP_FAILED',
+                    message: errorMessage,
+                    step: step
+                }
+            }), {
+                status: 500,
+                headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+            });
         }
 
         return new Response(JSON.stringify(response), {
@@ -378,12 +480,13 @@ Deno.serve(async (req) => {
 
     } catch (error) {
         console.error('Pipeline orchestrator error:', error);
+        const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
 
         return new Response(JSON.stringify({
             error: {
                 code: 'PIPELINE_ORCHESTRATOR_FAILED',
-                message: error.message,
-                step: req.body?.step || 'unknown'
+                message: errorMessage,
+                step: 'unknown'
             }
         }), {
             status: 500,
