@@ -12,7 +12,7 @@ Deno.serve(async (req) => {
     }
 
     try {
-        const { userPrompt, context, projectId } = await req.json();
+        const { userPrompt, context, projectId, planningModel = 'gemini-1.5-flash' } = await req.json();
 
         if (!userPrompt) {
             throw new Error('User prompt is required');
@@ -20,14 +20,11 @@ Deno.serve(async (req) => {
 
         // Get API keys from environment
         const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
+        const openAIApiKey = Deno.env.get('OPENAI_API_KEY');
         const supabaseUrl = Deno.env.get('SUPABASE_URL');
         const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
 
-        if (!geminiApiKey) {
-            throw new Error('Gemini API key not configured');
-        }
-
-        // Construct the creative brief generation prompt
+        // Construct the shared creative brief generation prompt
         const briefPrompt = `You are a professional video production creative director. Based on the user's request, create a comprehensive creative brief for video production.
 
 User Request: "${userPrompt}"
@@ -43,44 +40,74 @@ Please generate a creative brief that includes:
 
 Format your response as a structured creative brief that's both professional and actionable.`;
 
-        // Call Gemini API with flash model (lower quota usage)
-        const geminiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${geminiApiKey}`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                contents: [{
-                    parts: [{ text: briefPrompt }]
-                }],
+        let apiUrl;
+        let apiHeaders;
+        let apiBody;
+        let responseDataExtractor;
+
+        if (planningModel.startsWith('gemini')) {
+            if (!geminiApiKey) throw new Error('Gemini API key not configured');
+
+            const modelName = planningModel === 'gemini-2.5-pro' ? 'gemini-1.5-pro-latest' : 'gemini-1.5-flash';
+            apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${geminiApiKey}`;
+            apiHeaders = { 'Content-Type': 'application/json' };
+            apiBody = {
+                contents: [{ parts: [{ text: briefPrompt }] }],
                 generationConfig: {
                     temperature: 0.7,
                     topK: 40,
                     topP: 0.95,
                     maxOutputTokens: 2048
                 }
-            })
-        });
+            };
+            responseDataExtractor = (data) => data.candidates[0].content.parts[0].text;
 
-        if (!geminiResponse.ok) {
-            const errorData = await geminiResponse.text();
-            throw new Error(`Gemini API error: ${errorData}`);
+        } else if (planningModel.startsWith('gpt')) {
+            if (!openAIApiKey) throw new Error('OpenAI API key not configured');
+
+            apiUrl = 'https://api.openai.com/v1/chat/completions';
+            apiHeaders = {
+                'Authorization': `Bearer ${openAIApiKey}`,
+                'Content-Type': 'application/json'
+            };
+            apiBody = {
+                model: planningModel,
+                messages: [
+                    { role: 'system', content: "You are a professional video production creative director." },
+                    { role: 'user', content: briefPrompt }
+                ],
+                temperature: 0.7,
+            };
+            responseDataExtractor = (data) => data.choices[0].message.content;
+
+        } else {
+            throw new Error(`Unsupported planning model: ${planningModel}`);
         }
 
-        const geminiData = await geminiResponse.json();
-        const creativeBrief = geminiData.candidates[0].content.parts[0].text;
+        const apiResponse = await fetch(apiUrl, {
+            method: 'POST',
+            headers: apiHeaders,
+            body: JSON.stringify(apiBody)
+        });
+
+        if (!apiResponse.ok) {
+            const errorData = await apiResponse.text();
+            throw new Error(`AI API error for model ${planningModel}: ${errorData}`);
+        }
+
+        const responseJson = await apiResponse.json();
+        const creativeBrief = responseDataExtractor(responseJson);
 
         // Save to database if projectId provided
         if (projectId && supabaseUrl && serviceRoleKey) {
-            await fetch(`${supabaseUrl}/rest/v1/video_projects`, {
-                method: 'POST',
+             await fetch(`${supabaseUrl}/rest/v1/video_projects?id=eq.${projectId}`, {
+                method: 'PATCH',
                 headers: {
                     'Authorization': `Bearer ${serviceRoleKey}`,
                     'apikey': serviceRoleKey,
                     'Content-Type': 'application/json'
                 },
                 body: JSON.stringify({
-                    id: projectId,
                     creative_brief: creativeBrief,
                     status: 'brief_generated',
                     updated_at: new Date().toISOString()

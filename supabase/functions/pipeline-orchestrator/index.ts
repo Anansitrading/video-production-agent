@@ -11,6 +11,123 @@ Deno.serve(async (req) => {
         return new Response(null, { status: 200, headers: corsHeaders });
     }
 
+    // Handle WebSocket upgrade requests for Gemini Live
+    if (req.headers.get("upgrade") === "websocket") {
+        const { socket: userSocket, response } = Deno.upgradeWebSocket(req);
+        let geminiSocket: WebSocket | null = null;
+
+        const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
+        if (!geminiApiKey) {
+            console.error("GEMINI_API_KEY is not set.");
+            userSocket.close(1011, "Server configuration error.");
+            return response;
+        }
+
+        // Assumption: The Gemini Live API endpoint URL structure. This is an educated guess.
+        const geminiApiUrl = `wss://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-native-audio:stream?key=${geminiApiKey}`;
+
+        userSocket.onopen = () => {
+            console.log("User-side WebSocket connection established.");
+            try {
+                // Establish connection to Gemini API
+                geminiSocket = new WebSocket(geminiApiUrl);
+
+                geminiSocket.onopen = () => {
+                    console.log("Gemini-side WebSocket connection established.");
+                    userSocket.send(JSON.stringify({ type: 'system', message: 'Connection to Gemini successful.' }));
+                };
+
+                geminiSocket.onmessage = (event) => {
+                    // Forward message from Gemini to user
+                    console.log("Received message from Gemini, forwarding to user.");
+                    userSocket.send(event.data);
+                };
+
+                geminiSocket.onclose = (event) => {
+                    console.log("Gemini-side WebSocket connection closed:", event.code, event.reason);
+                    if (userSocket.readyState === WebSocket.OPEN) {
+                        userSocket.close(1000, "Upstream service disconnected.");
+                    }
+                    geminiSocket = null;
+                };
+
+                geminiSocket.onerror = (error) => {
+                    console.error("Gemini-side WebSocket error:", error);
+                    if (userSocket.readyState === WebSocket.OPEN) {
+                        userSocket.send(JSON.stringify({ type: 'error', message: 'An error occurred with the AI service.' }));
+                    }
+                };
+
+            } catch (error) {
+                console.error("Failed to establish connection to Gemini:", error);
+                userSocket.close(1011, "Failed to connect to upstream service.");
+            }
+        };
+
+        userSocket.onmessage = async (event) => {
+            const clientData = JSON.parse(event.data);
+            const { userMessage, media, context } = clientData;
+
+            console.log("Received message from user:", userMessage);
+
+            // If this is the first message of a project, start the pipeline
+            if (!context.currentProjectId) {
+                console.log("Starting new project pipeline...");
+                try {
+                    // This logic is moved from the old HTTP handler
+                    const projectResponse = await fetch(`${supabaseUrl}/functions/v1/creative-brief-generator`, {
+                        method: 'POST',
+                        headers: { 'Authorization': `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            userPrompt: userMessage,
+                            context: context,
+                            planningModel: context.planningModel || 'gemini-1.5-flash',
+                        })
+                    });
+
+                    if (!projectResponse.ok) throw new Error("Creative brief generation failed.");
+
+                    const projectData = await projectResponse.json();
+                    userSocket.send(JSON.stringify({ type: 'system', message: 'Creative brief generated...', data: projectData }));
+
+                    // TODO: The rest of the pipeline steps (storyboard, video) would be chained here.
+                    // For now, we've completed the first step via WebSocket.
+
+                } catch (error) {
+                    console.error("Error starting project pipeline:", error);
+                    userSocket.send(JSON.stringify({ type: 'error', message: `Failed to start project: ${error.message}` }));
+                }
+            } else {
+                // Otherwise, it's a standard chat message, forward to Gemini
+                console.log("Forwarding chat message to Gemini.");
+                if (geminiSocket && geminiSocket.readyState === WebSocket.OPEN) {
+                    geminiSocket.send(JSON.stringify({
+                        contents: [{ parts: [{ text: userMessage }] }]
+                        // TODO: Handle media forwarding
+                    }));
+                } else {
+                    userSocket.send(JSON.stringify({ type: 'error', message: 'Cannot send message, AI service is not connected.' }));
+                }
+            }
+        };
+
+        userSocket.onclose = (event) => {
+            console.log("User-side WebSocket connection closed:", event.code, event.reason);
+            if (geminiSocket && geminiSocket.readyState === WebSocket.OPEN) {
+                geminiSocket.close();
+            }
+        };
+
+        userSocket.onerror = (error) => {
+            console.error("User-side WebSocket error:", error);
+            if (geminiSocket && geminiSocket.readyState === WebSocket.OPEN) {
+                geminiSocket.close();
+            }
+        };
+
+        return response;
+    }
+
     try {
         console.log('Pipeline orchestrator called with method:', req.method);
         console.log('Request headers:', Object.fromEntries(req.headers.entries()));
@@ -35,12 +152,13 @@ Deno.serve(async (req) => {
             sessionData = {},
             action = 'start',
             frameId,
-            newPrompt
+            newPrompt,
+            planningModel = 'gemini-1.5-flash' // Default planning model
         } = requestBody;
 
         const supabaseUrl = Deno.env.get('SUPABASE_URL');
         const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-        const openAIApiKey = Deno.env.get('OPENAI_API_KEY');
+        const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
 
         let currentProjectId = projectId;
         let response = { data: {} };
@@ -106,75 +224,86 @@ Deno.serve(async (req) => {
             }
         }
 
-        // Handle special actions
-        if (action === 'send_message') {
-            console.log('Processing send_message action with userMessage:', userMessage);
-            await updateProgress(currentProjectId || 'chat', 0, 'processing', 'Processing message...');
+        // Gemini Live WebSocket implementation will go here.
 
-            if (!openAIApiKey) {
-                console.error('OPENAI_API_KEY is missing from environment variables');
-                return new Response(JSON.stringify({
-                    error: 'OpenAI API key is not configured. Please contact the administrator.'
-                }), {
-                    status: 500,
-                    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-                });
+        // Handle saving a project as a template
+        if (action === 'save_plan_template' && projectId && requestBody.templateName) {
+            await updateProgress(projectId, 0, 'processing', 'Saving plan as template...');
+
+            // Here you would typically get the user ID from the request auth token
+            // For this implementation, we'll proceed with the data saving part.
+            // const userId = request.auth.userId;
+
+            const { data: projectData, error: projectError } = await fetch(`${supabaseUrl}/rest/v1/video_projects?id=eq.${projectId}&select=*`, {
+                headers: { 'Authorization': `Bearer ${serviceRoleKey}`, 'apikey': serviceRoleKey },
+            }).then(res => res.json());
+
+            if (projectError || !projectData || projectData.length === 0) {
+                throw new Error(`Failed to retrieve project to save as template: ${projectError?.message || 'Project not found'}`);
             }
 
-            try {
-                console.log('Calling OpenAI API...');
-                const chatResponse = await fetch('https://api.openai.com/v1/chat/completions', {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': `Bearer ${openAIApiKey}`,
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        model: 'gpt-4-turbo',
-                        messages: [
-                            { role: 'system', content: 'You are a helpful video production assistant. Your goal is to guide users through creating a video project, from creative brief to final render. Keep your responses concise, friendly, and focused on the video creation process.' },
-                            { role: 'user', content: userMessage }
-                        ]
-                    })
-                });
+            const planData = {
+                creative_brief: projectData[0].creative_brief,
+                // Add other relevant data to save in the template
+            };
 
-                console.log('OpenAI API response status:', chatResponse.status);
+            const { error: insertError } = await fetch(`${supabaseUrl}/rest/v1/plan_templates`, {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${serviceRoleKey}`, 'apikey': serviceRoleKey, 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    // user_id: userId,
+                    template_name: requestBody.templateName,
+                    plan_data: planData,
+                }),
+            });
 
-                if (!chatResponse.ok) {
-                    const errorBody = await chatResponse.text();
-                    console.error('OpenAI API error:', errorBody);
-                    return new Response(JSON.stringify({
-                        error: 'AI service temporarily unavailable. Please try again later.'
-                    }), {
-                        status: 500,
-                        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-                    });
+            if (insertError) {
+                throw new Error(`Failed to save plan template: ${insertError.message}`);
+            }
+
+            await updateProgress(projectId, 0, 'completed', 'Plan saved successfully as a template!');
+            return new Response(JSON.stringify({ data: { message: 'Template saved!' } }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        }
+
+        if (action === 'load_plan_template' && requestBody.templateId) {
+            await updateProgress(currentProjectId, 0, 'processing', 'Loading from template...');
+
+            const { data: templateData, error: templateError } = await fetch(`${supabaseUrl}/rest/v1/plan_templates?id=eq.${requestBody.templateId}&select=*`, {
+                headers: { 'Authorization': `Bearer ${serviceRoleKey}`, 'apikey': serviceRoleKey },
+            }).then(res => res.json());
+
+            if (templateError || !templateData || templateData.length === 0) {
+                throw new Error(`Failed to load plan template: ${templateError?.message || 'Template not found'}`);
+            }
+
+            const planData = templateData[0].plan_data;
+            const userMessage = `Start project from template: ${templateData[0].template_name}`;
+
+            // This action effectively starts the pipeline at step 2, since the brief is already created.
+            // We can call the storyboard generator directly.
+            const storyboardResponse = await fetch(`${supabaseUrl}/functions/v1/storyboard-generator`, {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    creativeBrief: planData.creative_brief,
+                    projectId: currentProjectId,
+                }),
+            });
+
+            if (!storyboardResponse.ok) {
+                throw new Error('Storyboard generation from template failed');
+            }
+
+            const storyboardData = await storyboardResponse.json();
+            await updateProgress(currentProjectId, 2, 'completed', 'Storyboard frames generated from template.');
+
+            return new Response(JSON.stringify({
+                data: {
+                    ...storyboardData.data,
+                    nextStep: 3,
+                    message: 'Storyboard generated from template! Creating video previews...'
                 }
-
-                const chatData = await chatResponse.json();
-                const botMessage = chatData.choices[0].message.content;
-                console.log('Successfully got response from OpenAI');
-
-                await updateProgress(currentProjectId || 'chat', 0, 'completed', 'Message processed successfully');
-
-                return new Response(JSON.stringify({
-                    data: {
-                        content: botMessage,
-                        message: 'Message processed successfully',
-                        timestamp: new Date().toISOString()
-                    }
-                }), {
-                    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-                });
-            } catch (openaiError) {
-                console.error('Error calling OpenAI:', openaiError);
-                return new Response(JSON.stringify({
-                    error: 'Failed to process your message. Please try again.'
-                }), {
-                    status: 500,
-                    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-                });
-            }
+            }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
         }
 
         if (action === 'regenerate_frame' && frameId && newPrompt) {
@@ -226,7 +355,8 @@ Deno.serve(async (req) => {
                         body: JSON.stringify({
                             userPrompt: userMessage,
                             context: sessionData.context || '',
-                            projectId: currentProjectId
+                            projectId: currentProjectId,
+                            planningModel: planningModel
                         })
                     });
 

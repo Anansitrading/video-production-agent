@@ -65,6 +65,14 @@ export interface ChatSession {
   created_at: string
 }
 
+export interface PlanTemplate {
+  id: string;
+  user_id: string;
+  template_name: string;
+  plan_data: Record<string, any>;
+  created_at: string;
+}
+
 // Helpers
 // Safely serialize arbitrary data to plain JSON-compatible objects.
 // - Converts Date to ISO string
@@ -150,6 +158,17 @@ export const supabaseApi = {
     
     if (error) throw error
     return data
+  },
+
+  // Plan templates
+  async getPlanTemplates() {
+    const { data, error } = await supabase
+      .from('plan_templates')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (error) throw error;
+    return data as PlanTemplate[];
   },
 
   // Storyboard frames

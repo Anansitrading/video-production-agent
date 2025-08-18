@@ -20,6 +20,14 @@ interface VideoAgentContextType {
   isProcessing: boolean
   currentStep: number
 
+  // Gemini Controls State
+  turnCoverage: boolean
+  affectiveDialog: boolean
+  proactiveAudio: boolean
+  groundingWithGoogleSearch: boolean
+  selectedVoice: string
+  planningModel: string
+
   // Actions
   startNewProject: (userMessage: string) => Promise<void>
   sendMessage: (message: string) => Promise<void>
@@ -27,6 +35,18 @@ interface VideoAgentContextType {
   approveStoryboard: () => Promise<void>
   loadProject: (projectId: string) => Promise<void>
   resetSession: () => void
+
+  // Gemini Controls Setters
+  setTurnCoverage: (value: boolean) => void
+  setAffectiveDialog: (value: boolean) => void
+  setProactiveAudio: (value: boolean) => void
+  setGroundingWithGoogleSearch: (value: boolean) => void
+  setSelectedVoice: (value: string) => void
+  setPlanningModel: (value: string) => void
+
+  // Template Actions
+  saveProjectAsTemplate: (templateName: string) => Promise<void>;
+  loadProjectFromTemplate: (templateId: string) => Promise<void>;
 }
 
 const VideoAgentContext = createContext<VideoAgentContextType>({} as VideoAgentContextType)
@@ -39,6 +59,64 @@ export function VideoAgentProvider({ children }: { children: React.ReactNode }) 
   const [isProcessing, setIsProcessing] = useState(false)
   const [currentStep, setCurrentStep] = useState(1)
 
+  // State for Gemini Controls
+  const [turnCoverage, setTurnCoverage] = useState(true)
+  const [affectiveDialog, setAffectiveDialog] = useState(false)
+  const [proactiveAudio, setProactiveAudio] = useState(true)
+  const [groundingWithGoogleSearch, setGroundingWithGoogleSearch] = useState(false)
+  const [selectedVoice, setSelectedVoice] = useState('voice1')
+  const [planningModel, setPlanningModel] = useState('gemini-2.5-pro')
+
+  // WebSocket State
+  const [socket, setSocket] = useState<WebSocket | null>(null)
+
+  // Effect to establish and manage WebSocket connection
+  useEffect(() => {
+    // TODO: Replace with your actual Supabase project ref
+    const supabaseProjectRef = 'deuqjwneopetvlucvwzo'
+    const wsUrl = `wss://${supabaseProjectRef}.supabase.co/functions/v1/pipeline-orchestrator`
+
+    const ws = new WebSocket(wsUrl)
+
+    ws.onopen = () => {
+      console.log('WebSocket connection established')
+      setSocket(ws)
+    }
+
+    ws.onmessage = (event) => {
+      console.log('Received from server:', event.data)
+      const serverMessage = JSON.parse(event.data)
+
+      // Add server messages to chat pane
+      addMessage({
+        type: serverMessage.type === 'system' || serverMessage.type === 'error' ? 'agent' : 'agent',
+        content: serverMessage.message || serverMessage.content,
+        status: serverMessage.type === 'error' ? 'error' : 'completed'
+      })
+    }
+
+    ws.onclose = () => {
+      console.log('WebSocket connection closed')
+      setSocket(null)
+    }
+
+    ws.onerror = (error) => {
+      console.error('WebSocket error:', error)
+      addMessage({
+        type: 'agent',
+        content: 'A connection error occurred. Please refresh the page to reconnect.',
+        status: 'error',
+      })
+    }
+
+    // Cleanup on unmount
+    return () => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.close()
+      }
+    }
+  }, []) // Empty dependency array ensures this runs only once
+
   // Add message to chat
   const addMessage = (message: Omit<Message, 'id' | 'timestamp'>) => {
     const newMessage: Message = {
@@ -50,70 +128,17 @@ export function VideoAgentProvider({ children }: { children: React.ReactNode }) 
     return newMessage
   }
 
-  // Start new video project
+  // Start new video project by sending a message through the WebSocket
   const startNewProject = async (userMessage: string) => {
-    try {
-      setIsProcessing(true)
-      setCurrentStep(1)
-      
-      // Add user message
-      addMessage({
-        type: 'user',
-        content: userMessage
-      })
-
-      // Add processing message
-      const processingMsg = addMessage({
-        type: 'agent',
-        content: '🎬 **Starting your video project!**\n\nStep 1: Analyzing your request and creating a professional creative brief with Gemini AI...\n\nThis will establish the foundation for your entire video project, including target audience, tone, style, and key scenes.',
-        status: 'processing',
-        step: 1
-      })
-
-      // Call pipeline orchestrator
-      const response = await supabaseApi.callEdgeFunction('pipeline-orchestrator', {
-        userMessage,
-        step: 1,
-        action: 'start'
-      })
-
-      if (response.data) {
-        const { creativeBrief, projectId } = response.data
-        
-        // Update processing message with results
-        setMessages(prev => prev.map(msg => 
-          msg.id === processingMsg.id 
-            ? { 
-                ...msg, 
-                content: `✨ **Creative Brief Generated Successfully!**\n\n${creativeBrief}\n\n---\n\n**Next Step:** I'll now generate storyboard frames based on this creative brief using DALL-E for high-quality cinematic visuals.`,
-                status: 'completed'
-              }
-            : msg
-        ))
-
-        // Load project data
-        if (projectId) {
-          await loadProject(projectId)
-          setCurrentStep(2)
-          
-          // Proceed to storyboard generation
-          setTimeout(() => generateStoryboard(projectId, creativeBrief), 2000)
-        }
-      }
-    } catch (error) {
-      console.error('Error starting project:', error)
-      const errorMessage = error.message?.includes('quota') || error.message?.includes('rate limit')
-        ? '⚠️ **API quota limit reached.** The Gemini AI service is temporarily unavailable due to high usage. This is expected during peak hours. Please try again in a few minutes.'
-        : 'Sorry, there was an error starting your project. Please try again.'
-      
-      addMessage({
-        type: 'agent',
-        content: errorMessage,
-        status: 'error'
-      })
-    } finally {
-      setIsProcessing(false)
-    }
+    resetSession();
+    // The welcome message will be cleared, let's add a new one.
+    addMessage({
+      type: 'agent',
+      content: '🎬 **Starting your video project!**\n\nI will now analyze your request and create a professional creative brief...',
+      status: 'processing',
+    });
+    // Send the initial message via the unified sendMessage function
+    sendMessage(userMessage);
   }
 
   // Generate storyboard frames
@@ -227,19 +252,41 @@ export function VideoAgentProvider({ children }: { children: React.ReactNode }) 
     }
   }
 
-  // Send regular message
-  const sendMessage = async (message: string) => {
+  // Send message via WebSocket
+  const sendMessage = async (message: string, media?: { name: string; type: string; data: string | Blob }) => {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      addMessage({
+        type: 'agent',
+        content: 'Connection not established. Please wait or refresh the page.',
+        status: 'error'
+      });
+      console.error('WebSocket is not open. readyState:', socket?.readyState);
+      return;
+    }
+
+    // Add user message to the UI immediately
     addMessage({
       type: 'user',
-      content: message
-    })
+      content: message,
+      data: media ? { media } : undefined,
+    });
 
-    // Add bot response (simplified for demo)
-    addMessage({
-      type: 'agent',
-      content: 'I understand your request. For this demo, please start a new project to see the full AI pipeline in action.',
-      status: 'completed'
-    })
+    // Send the message and current context to the backend
+    const payload = {
+      userMessage: message,
+      media,
+      context: {
+        turnCoverage,
+        affectiveDialog,
+        proactiveAudio,
+        groundingWithGoogleSearch,
+        selectedVoice,
+        planningModel,
+        currentProjectId: currentProject?.id,
+      }
+    };
+
+    socket.send(JSON.stringify(payload));
   }
 
   // Regenerate single frame
@@ -416,6 +463,65 @@ export function VideoAgentProvider({ children }: { children: React.ReactNode }) 
     setCurrentStep(1)
   }
 
+  // Save project as a template
+  const saveProjectAsTemplate = async (templateName: string) => {
+    if (!currentProject) {
+      addMessage({ type: 'agent', content: 'No active project to save.', status: 'error' });
+      return;
+    }
+    try {
+      addMessage({ type: 'agent', content: `Saving current plan as template: "${templateName}"...`, status: 'processing' });
+      await supabaseApi.callEdgeFunction('pipeline-orchestrator', {
+        action: 'save_plan_template',
+        projectId: currentProject.id,
+        templateName: templateName,
+      });
+      addMessage({ type: 'agent', content: 'Template saved successfully!', status: 'completed' });
+    } catch (error) {
+      console.error('Error saving template:', error);
+      addMessage({ type: 'agent', content: `Error saving template: ${error.message}`, status: 'error' });
+    }
+  }
+
+  // Load project from a template
+  const loadProjectFromTemplate = async (templateId: string) => {
+    try {
+      setIsProcessing(true);
+      resetSession(); // Start with a clean slate
+      addMessage({ type: 'agent', content: 'Loading project from template...', status: 'processing' });
+
+      // Call the orchestrator to load the template and start the pipeline
+      const response = await supabaseApi.callEdgeFunction('pipeline-orchestrator', {
+        action: 'load_plan_template',
+        templateId: templateId,
+      });
+
+      // The backend will return the result of the first step (storyboard generation)
+      if (response.data) {
+        const { storyboardFrames: frames, projectId } = response.data;
+        addMessage({
+          type: 'agent',
+          content: `✨ Project loaded from template! Storyboard generated with ${frames?.length || 0} frames.`,
+          status: 'completed',
+          data: { storyboardFrames: frames }
+        });
+        if (frames) {
+          setStoryboardFrames(frames);
+          setCurrentStep(3); // Move to video preview step
+          if (projectId) {
+            await loadProject(projectId);
+            setTimeout(() => generateVideoPreviews(projectId, frames), 2000);
+          }
+        }
+      }
+    } catch (error) {
+      console.error('Error loading from template:', error);
+      addMessage({ type: 'agent', content: `Error loading from template: ${error.message}`, status: 'error' });
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
   // Initialize with welcome message
   useEffect(() => {
     if (messages.length === 0) {
@@ -439,7 +545,22 @@ export function VideoAgentProvider({ children }: { children: React.ReactNode }) 
     regenerateFrame,
     approveStoryboard,
     loadProject,
-    resetSession
+    resetSession,
+    saveProjectAsTemplate,
+    loadProjectFromTemplate,
+    // Gemini Controls
+    turnCoverage,
+    affectiveDialog,
+    proactiveAudio,
+    groundingWithGoogleSearch,
+    selectedVoice,
+    planningModel,
+    setTurnCoverage,
+    setAffectiveDialog,
+    setProactiveAudio,
+    setGroundingWithGoogleSearch,
+    setSelectedVoice,
+    setPlanningModel,
   }
 
   return (
